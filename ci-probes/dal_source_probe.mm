@@ -13,8 +13,19 @@
 #include <stdint.h>
 
 extern "C" CMIOHardwarePlugInRef PlugInMain(CFAllocatorRef, CFUUIDRef);
+#include <mutex>
+#include <vector>
 static std::atomic<int> g_alerts{0};
-static void StreamAltered(CMIOStreamID, void*, void*) { g_alerts.fetch_add(1); }
+static std::mutex g_samples_mutex;
+static std::vector<CMSampleBufferRef> g_samples;
+static void StreamAltered(CMIOStreamID, void *sample, void*) {
+  g_alerts.fetch_add(1);
+  if (sample) {
+    CFRetain((CFTypeRef)sample);
+    std::lock_guard lock(g_samples_mutex);
+    g_samples.push_back((CMSampleBufferRef)sample);
+  }
+}
 
 static std::string CopyName(CMIOHardwarePlugInRef ref,
                             CMIOHardwarePlugInInterface *iface,
@@ -33,11 +44,6 @@ static std::string CopyName(CMIOHardwarePlugInRef ref,
 
 static bool PixelNonBlack(CMSampleBufferRef sb, int *print_index) {
   CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
-  if (print_index && *print_index < 3) {
-    std::printf("SOURCE_PB idx=%d sb=%p cfType=%lu sbType=%lu pb=%p\n", *print_index, (void*)sb, (unsigned long)CFGetTypeID((CFTypeRef)sb), (unsigned long)CMSampleBufferGetTypeID(), (void*)pb);
-    std::fflush(stdout);
-    ++(*print_index);
-  }
   if (!pb) return false;
   CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
   size_t w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb);
@@ -46,10 +52,6 @@ static bool PixelNonBlack(CMSampleBufferRef sb, int *print_index) {
   const unsigned char *base = (const unsigned char *)CVPixelBufferGetBaseAddress(pb);
   bool any = false;
   long acc = 0; int cnt = 0;
-  if (print_index && *print_index < 2) {
-    std::printf("SOURCE_DIAG idx=%d pb=%p fmt=0x%08x w=%zu h=%zu bpr=%zu base=%p\n", *print_index, (void*)pb, (unsigned)fmt, w, h, bpr, (const void*)base);
-    std::fflush(stdout);
-  }
   if (base && w && h && bpr) {
     for (size_t y = 0; y < h; y += 16) {
       for (size_t x = 0; x < w; x += 16) {
@@ -119,19 +121,24 @@ int main(void) {
     std::printf("START_ERR=%d\n", (int)serr);
     std::fflush(stdout);
     if (serr != noErr) { std::printf("SOURCE_START_FAIL\n"); return 4; }
+    for (int i = 0; i < 100; ++i) {
+      std::lock_guard lock(g_samples_mutex);
+      if (g_samples.size() >= 8) break;
+      usleep(100000);
+    }
+    iface->DeviceStopStream(ref, device_id, stream_id);
+    std::vector<CMSampleBufferRef> samples;
+    {
+      std::lock_guard lock(g_samples_mutex);
+      samples = g_samples;
+    }
     int frames = 0, nonblack = 0, print_index = 0;
-    for (int i = 0; i < 100 && frames < 8; ++i) {
-      if (CMSimpleQueueGetCount(queue) > 0) {
-        const void *sample = CMSimpleQueueDequeue(queue);
-        if (!sample) { usleep(100000); continue; }
-        ++frames;
-        if (PixelNonBlack((CMSampleBufferRef)sample, &print_index)) ++nonblack;
-      } else {
-        usleep(100000);
-      }
+    for (CMSampleBufferRef sb : samples) {
+      ++frames;
+      if (PixelNonBlack(sb, &print_index)) ++nonblack;
+      CFRelease((CFTypeRef)sb);
     }
     std::printf("SOURCE_FRAMES=%d NONBLACK=%d ALERTS=%d\n", frames, nonblack, g_alerts.load());
-    iface->DeviceStopStream(ref, device_id, stream_id);
     iface->Teardown(ref);
     if (frames > 0 && nonblack > 0) { std::printf("DAL_SOURCE_PASS\n"); return 0; }
     std::printf("DAL_SOURCE_NO_FRAMES\n");
