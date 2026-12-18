@@ -33,6 +33,11 @@ static std::string CopyName(CMIOHardwarePlugInRef ref,
 
 static bool PixelNonBlack(CMSampleBufferRef sb, int *print_index) {
   CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
+  if (print_index && *print_index < 3) {
+    std::printf("SOURCE_PB idx=%d sb=%p cfType=%lu sbType=%lu pb=%p\n", *print_index, (void*)sb, (unsigned long)CFGetTypeID((CFTypeRef)sb), (unsigned long)CMSampleBufferGetTypeID(), (void*)pb);
+    std::fflush(stdout);
+    ++(*print_index);
+  }
   if (!pb) return false;
   CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
   size_t w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb);
