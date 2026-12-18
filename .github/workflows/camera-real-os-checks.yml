@@ -50,6 +50,12 @@ jobs:
             -framework Foundation -framework CoreMediaIO \
             -framework CoreMedia -framework CoreVideo \
             ci-probes/dal_inproc.mm -o /tmp/dal_inproc
+          xcrun --sdk macosx clang++ -std=c++17 -O1 -Iapps/desktop/src -c \
+            apps/desktop/src/platform/macos/virtual_camera/dal/crossdesk_camera_plugin.cpp -o /tmp/dal_plugin.o
+          xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 \
+            -framework Foundation -framework CoreMediaIO -framework CoreMediaIO \
+            -framework CoreMedia -framework CoreVideo -framework IOKit \
+            ci-probes/dal_source_probe.mm /tmp/dal_plugin.o -o /tmp/dal_source_probe
       - name: AVFoundation end-to-end attempt
         run: |
           rm -f /tmp/crossdesk-vcam-*.sock
@@ -97,12 +103,31 @@ jobs:
           wait $SERVER_PID 2>/dev/null || true
           echo "INPROC_RC=$INPROC_RC"
           exit 0
+      - name: Linked DAL plugin source capture harness
+        run: |
+          rm -f /tmp/crossdesk-vcam-*.sock
+          python3 ci-probes/frame_server.py > /tmp/frame_server3.log 2>&1 &
+          SERVER_PID=$!
+          sleep 1
+          set +e
+          /tmp/dal_source_probe > /tmp/dal_source.log 2>&1
+          SOURCE_RC=$?
+          set -e
+          echo "--- frame server 3 ---"
+          tail -20 /tmp/frame_server3.log
+          echo "--- dal source ---"
+          cat /tmp/dal_source.log
+          kill $SERVER_PID 2>/dev/null || true
+          wait $SERVER_PID 2>/dev/null || true
+          echo "SOURCE_RC=$SOURCE_RC"
+          exit 0
       - name: Gate on real macOS plugin validation
         run: |
           echo '--- summary ---'
           echo 'AVFoundation:'; tail -5 /tmp/dal_probe.log 2>/dev/null || true
           echo 'In-process:'; tail -8 /tmp/dal_inproc.log 2>/dev/null || true
-          if grep -q 'DAL_PROBE_PASS' /tmp/dal_probe.log 2>/dev/null || grep -q 'DAL_INPROC_PASS' /tmp/dal_inproc.log 2>/dev/null; then
+          echo 'Linked source:'; tail -10 /tmp/dal_source.log 2>/dev/null || true
+          if grep -q 'DAL_PROBE_PASS' /tmp/dal_probe.log 2>/dev/null || grep -q 'DAL_INPROC_PASS' /tmp/dal_inproc.log 2>/dev/null || grep -q 'DAL_SOURCE_PASS' /tmp/dal_source.log 2>/dev/null; then
             echo 'REAL_MACOS_PLUGIN_PASS'; exit 0
           fi
           echo 'REAL_MACOS_PLUGIN_FAIL'; exit 1
