@@ -79,6 +79,21 @@ static std::string GetCMIODeviceName(CMIOObjectID dev) {
 int main(int argc, char **argv) {
   (void)argc; (void)argv;
   @autoreleasepool {
+    AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    std::printf("AUTH_BEFORE=%ld\n", (long)auth);
+    if (auth == AVAuthorizationStatusNotDetermined) {
+      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+      [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
+                               completionHandler:^(BOOL granted) {
+        std::printf("AUTH_REPLY=%d\n", granted ? 1 : 0); std::fflush(stdout);
+        dispatch_semaphore_signal(sem);
+      }];
+      dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC);
+      if (dispatch_semaphore_wait(sem, deadline) != 0) std::printf("AUTH_TIMEOUT\n");
+    }
+    auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    std::printf("AUTH_AFTER=%ld\n", (long)auth);
+    std::fflush(stdout);
     CMIOObjectPropertyAddress addr = { kCMIOHardwarePropertyDevices, kCMIOObjectPropertyScopeGlobal,
                                        kCMIOObjectPropertyElementMain };
     UInt32 size = 0;
@@ -100,8 +115,7 @@ int main(int argc, char **argv) {
 
     AVCaptureDeviceDiscoverySession *ds = [AVCaptureDeviceDiscoverySession
         discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeExternal,
-                                          AVCaptureDeviceTypeBuiltInWideAngleCamera,
-                                          AVCaptureDeviceTypeContinuityCamera]
+                                          AVCaptureDeviceTypeBuiltInWideAngleCamera]
         mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified];
     NSArray<AVCaptureDevice *> *legacy = [AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
@@ -125,19 +139,6 @@ int main(int argc, char **argv) {
     std::printf("FOUND_DEVICE %s uid=%s\n", [[target localizedName] UTF8String], [[target uniqueID] UTF8String]);
     std::fflush(stdout);
 
-    AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
-    std::printf("AUTH_BEFORE=%ld\n", (long)auth);
-    if (auth == AVAuthorizationStatusNotDetermined) {
-      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-      [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
-                               completionHandler:^(BOOL granted) {
-        std::printf("AUTH_REPLY=%d\n", granted ? 1 : 0); std::fflush(stdout);
-        dispatch_semaphore_signal(sem);
-      }];
-      dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC);
-      if (dispatch_semaphore_wait(sem, deadline) != 0) std::printf("AUTH_TIMEOUT\n");
-    }
-    std::fflush(stdout);
 
     NSError *error = nil;
     AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:target error:&error];
