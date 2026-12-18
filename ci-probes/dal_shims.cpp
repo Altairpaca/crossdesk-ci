@@ -3,6 +3,7 @@
 #include <CoreVideo/CoreVideo.h>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 
 static std::atomic<uint32_t> g_next_id{100};
 
@@ -25,6 +26,10 @@ int32_t CMIOSampleBufferCreateForImageBuffer(CFAllocatorRef alloc, CVImageBuffer
     CMVideoFormatDescriptionRef fmt, const CMSampleTimingInfo *timing, uint64_t, uint32_t,
     CMSampleBufferRef *out) {
   if (!out) return -50;
-  return CMSampleBufferCreateReadyWithImageBuffer(alloc, image, fmt, timing, out);
+  static std::atomic<int> calls{0};
+  OSStatus st = CMSampleBufferCreateReadyWithImageBuffer(alloc, image, fmt, timing, out);
+  int n = calls.fetch_add(1);
+  if (n < 3) std::fprintf(stderr, "SHIM_SAMPLE call=%d ret=%d image=%p out=%p\n", n, (int)st, (void*)image, (void*)(out ? *out : nullptr));
+  return st;
 }
 }

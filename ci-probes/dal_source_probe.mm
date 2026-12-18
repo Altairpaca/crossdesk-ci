@@ -41,6 +41,10 @@ static bool PixelNonBlack(CMSampleBufferRef sb, int *print_index) {
   const unsigned char *base = (const unsigned char *)CVPixelBufferGetBaseAddress(pb);
   bool any = false;
   long acc = 0; int cnt = 0;
+  if (print_index && *print_index < 2) {
+    std::printf("SOURCE_DIAG idx=%d pb=%p fmt=0x%08x w=%zu h=%zu bpr=%zu base=%p\n", *print_index, (void*)pb, (unsigned)fmt, w, h, bpr, (const void*)base);
+    std::fflush(stdout);
+  }
   if (base && w && h && bpr) {
     for (size_t y = 0; y < h; y += 16) {
       for (size_t x = 0; x < w; x += 16) {
