@@ -35,7 +35,6 @@ extern "C" OSStatus stub_CMIOSampleBufferCreateForImageBuffer(CFAllocatorRef all
   if (!out) return -50;
   return CMSampleBufferCreateReadyWithImageBuffer(alloc, image, fmt, timing, out);
 }
-extern "C" UInt64 CMIOGetNextSequenceNumber(UInt64);
 extern "C" OSStatus CMIOSampleBufferCreateForImageBuffer(CFAllocatorRef, CVImageBufferRef, CMVideoFormatDescriptionRef, const CMSampleTimingInfo *, UInt64, uint32_t, CMSampleBufferRef *);
 #define CROSSDESK_INTERPOSE(_replacement, _replacee) \
   __attribute__((used)) static struct { const void *replacement; const void *replacee; } \
@@ -46,7 +45,6 @@ CROSSDESK_INTERPOSE(stub_CMIOObjectsPublishedAndDied, CMIOObjectsPublishedAndDie
 CROSSDESK_INTERPOSE(stub_CMIOStreamClockCreate, CMIOStreamClockCreate)
 CROSSDESK_INTERPOSE(stub_CMIOStreamClockInvalidate, CMIOStreamClockInvalidate)
 CROSSDESK_INTERPOSE(stub_CMIOStreamClockPostTimingEvent, CMIOStreamClockPostTimingEvent)
-CROSSDESK_INTERPOSE(stub_CMIOGetNextSequenceNumber, CMIOGetNextSequenceNumber)
 CROSSDESK_INTERPOSE(stub_CMIOSampleBufferCreateForImageBuffer, CMIOSampleBufferCreateForImageBuffer)
 
 static std::atomic<int> g_alerts{0};
