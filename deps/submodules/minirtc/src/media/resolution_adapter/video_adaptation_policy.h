@@ -1,0 +1,223 @@
+/*
+ * @Author: DI JUNKUN
+ * @Date: 2026-09-01
+ * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
+ */
+
+#ifndef _VIDEO_ADAPTATION_POLICY_H_
+#define _VIDEO_ADAPTATION_POLICY_H_
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace minirtc {
+
+// Timing and network thresholds shared by the screen-content adaptation
+// state machine. Keep the pure decisions here so policy changes can be unit
+// tested without constructing an ICE transport.
+class VideoAdaptationPolicy {
+public:
+  struct FrameHealthSignals {
+    bool encoded_frame_rate_low = false;
+    bool capture_frame_rate_low = false;
+    bool pacer_rejection_high = false;
+    bool encode_queue_drop_high = false;
+    bool rate_control_drop_high = false;
+
+    bool Any() const {
+      return encoded_frame_rate_low || capture_frame_rate_low ||
+             pacer_rejection_high || encode_queue_drop_high ||
+             rate_control_drop_high;
+    }
+  };
+
+  static constexpr int64_t kBandwidthMappingStabilityMs = 2000;
+  static constexpr int64_t kBandwidthMappingIncreaseStabilityMs = 500;
+  static constexpr int64_t kBandwidthResolutionStartupGraceMs = 5000;
+  static constexpr int64_t kBandwidthResolutionCooldownMs = 5000;
+  static constexpr int64_t kStaticContentEnterHoldMs = 1000;
+  static constexpr int64_t kStaticContentExitHoldMs = 3000;
+  static constexpr int64_t kFrameHealthWindowMs = 1000;
+  static constexpr int64_t kFrameHealthSustainMs = 1500;
+
+  static constexpr float kStaticContentMaxLossRate = 0.02f;
+  static constexpr int64_t kStaticContentMaxRttMs = 150;
+  static constexpr float kStaticContentCriticalLossRate = 0.05f;
+  static constexpr int64_t kStaticContentCriticalRttMs = 300;
+
+  // Ignore small bandwidth-estimate movements. A spatial downgrade is only
+  // useful when the mapped area is at least 20% below the current area.
+  static constexpr int kMeaningfulDownscaleAreaPercent = 80;
+  static constexpr int kPacerRejectionThresholdPercent = 10;
+  static constexpr int kEncodeQueueDropThresholdPercent = 5;
+  // A resize needs spare capacity. Apply the same loss tolerance before
+  // and during a trial, counting only explicit rate-control decisions.
+  static constexpr int kRateControlDropThresholdPercent = 10;
+  static constexpr int kMinimumPacerAdmissionSamples = 15;
+  static constexpr size_t kLowFrameRateWindowCount = 3;
+  static constexpr size_t kLowFrameRateRequiredWindows = 2;
+  static constexpr int kBalancedFrameRate = 30;
+  static constexpr int kBalancedMinimumFrameRate = 15;
+
+  // Step once per completed observation window. Zero means the ordinary
+  // bandwidth limit applies. Hold between the low and high QP thresholds.
+  static int QualityFrameRateLimit(int current_fps, int limit, float qp,
+                                   bool h264, bool healthy_queues) {
+    if (qp < 0) return 0;
+    const float high = h264 ? 37.0f / 51 : 0.68f;
+    const float low = h264 ? 34.0f / 51 : 0.60f;
+    if (qp > high) {
+      if (current_fps > kBalancedFrameRate) return kBalancedFrameRate;
+      if (current_fps > 24) return 24;
+      if (current_fps > 20) return 20;
+      return kBalancedMinimumFrameRate;
+    }
+    if (limit && healthy_queues && current_fps >= limit && qp <= low) {
+      if (limit < 20) return 20;
+      if (limit < 24) return 24;
+      if (limit < kBalancedFrameRate) return kBalancedFrameRate;
+      return 0;
+    }
+    return limit;
+  }
+
+  // Used for queue deadlines and diagnostics, not upgrade eligibility.
+  static int ReferenceFrameRate(int configured_frame_rate) {
+    return std::min(configured_frame_rate, kBalancedFrameRate);
+  }
+
+  static int FrameRateForWindow(uint64_t frames, int64_t duration_ms) {
+    if (duration_ms <= 0) return 0;
+    return static_cast<int>((frames * 1000 + duration_ms / 2) / duration_ms);
+  }
+
+  static size_t CountLowFrameRateWindows(
+      int configured_frame_rate,
+      const std::array<int, kLowFrameRateWindowCount>& frame_rates,
+      size_t valid_window_count) {
+    const size_t count =
+        valid_window_count < frame_rates.size() ? valid_window_count
+                                                 : frame_rates.size();
+    const int minimum_frame_rate =
+        ReferenceFrameRate(configured_frame_rate);
+    size_t low_window_count = 0;
+    for (size_t i = 0; i < count; ++i) {
+      if (frame_rates[i] < minimum_frame_rate) {
+        ++low_window_count;
+      }
+    }
+    return low_window_count;
+  }
+
+  static bool IsEncodedFrameRatePersistentlyLow(
+      int configured_frame_rate,
+      const std::array<int, kLowFrameRateWindowCount>& frame_rates,
+      size_t valid_window_count) {
+    return valid_window_count >= kLowFrameRateWindowCount &&
+           CountLowFrameRateWindows(configured_frame_rate, frame_rates,
+                                    valid_window_count) >= kLowFrameRateRequiredWindows;
+  }
+
+  static FrameHealthSignals EvaluateFrameHealth(
+      int configured_frame_rate, bool encoded_frame_rate_persistently_low,
+      bool admission_metrics_ready, int capture_frame_rate,
+      uint64_t capture_samples, uint64_t pacer_rejected_samples,
+      uint64_t encode_queue_dropped_samples, uint64_t rate_control_drops) {
+    const int minimum_frame_rate =
+        ReferenceFrameRate(configured_frame_rate);
+    FrameHealthSignals signals;
+    signals.encoded_frame_rate_low = encoded_frame_rate_persistently_low;
+    signals.capture_frame_rate_low =
+        admission_metrics_ready && capture_frame_rate < minimum_frame_rate;
+    signals.pacer_rejection_high =
+        admission_metrics_ready &&
+        capture_samples >= kMinimumPacerAdmissionSamples &&
+        pacer_rejected_samples * 100 >=
+            capture_samples * kPacerRejectionThresholdPercent;
+    signals.encode_queue_drop_high =
+        admission_metrics_ready &&
+        capture_samples >= kMinimumPacerAdmissionSamples &&
+        encode_queue_dropped_samples * 100 >=
+            capture_samples * kEncodeQueueDropThresholdPercent;
+    signals.rate_control_drop_high =
+        admission_metrics_ready &&
+        capture_samples >= kMinimumPacerAdmissionSamples &&
+        rate_control_drops * 100 >=
+            capture_samples * kRateControlDropThresholdPercent;
+    return signals;
+  }
+
+  static bool IsFrameHealthPressureSustained(int64_t now_ms,
+                                             int64_t pressure_since_ms) {
+    return pressure_since_ms > 0 && now_ms >= pressure_since_ms &&
+           now_ms - pressure_since_ms >= kFrameHealthSustainMs;
+  }
+
+  static bool IsStaticContentCandidate(bool is_screen_content, bool in_alr,
+                                       float loss_rate, int64_t rtt_ms) {
+    return is_screen_content && in_alr &&
+           loss_rate <= kStaticContentMaxLossRate &&
+           rtt_ms <= kStaticContentMaxRttMs;
+  }
+
+  static bool IsStaticContentNetworkCritical(float loss_rate, int64_t rtt_ms) {
+    return loss_rate >= kStaticContentCriticalLossRate ||
+           rtt_ms >= kStaticContentCriticalRttMs;
+  }
+
+  // The media budget already excludes FEC and measured retransmissions.
+  // Reserve headroom for further repairs before estimating how many small
+  // screen updates fit. Charging loss to a fixed fps ceiling throttles even
+  // a few changing digits that consume a tiny fraction of the media rate.
+  static int DeltaFrameBudget(int media_bps, double loss_rate,
+                              bool short_repairs = false) {
+    constexpr double kFullRateLoss = 0.02;
+    constexpr double kNoBoostLoss = 0.15;
+    if (media_bps <= 0 || !(loss_rate >= 0 && loss_rate < 1))
+      return 0;
+    if (loss_rate <= kFullRateLoss) return media_bps;
+    // With a drained pacer and isolated losses a fast RTX can finish before
+    // the next update. Keep room for a second round of repairs, then taper
+    // to zero as losses approach the limit of the protection budget.
+    const double fraction = short_repairs
+        ? std::min(1.0 - 2 * (loss_rate - kFullRateLoss), (0.20 - loss_rate) / 0.10)
+        : (kNoBoostLoss - loss_rate) / (kNoBoostLoss - kFullRateLoss);
+    if (fraction <= 0) return 0;
+    return static_cast<int>(media_bps * fraction);
+  }
+
+  static bool IsBandwidthMappingStable(int64_t now_ms,
+                                       int64_t candidate_since_ms) {
+    return candidate_since_ms > 0 && now_ms >= candidate_since_ms &&
+           now_ms - candidate_since_ms >= kBandwidthMappingStabilityMs;
+  }
+
+  static bool IsBandwidthStartupGraceElapsed(int64_t now_ms,
+                                             int64_t source_started_ms) {
+    return source_started_ms > 0 && now_ms >= source_started_ms &&
+           now_ms - source_started_ms >= kBandwidthResolutionStartupGraceMs;
+  }
+
+  static bool IsMeaningfulBandwidthDownscale(int64_t current_area,
+                                             int64_t target_area) {
+    return current_area > 0 && target_area > 0 && target_area < current_area &&
+           target_area * 100 <= current_area * kMeaningfulDownscaleAreaPercent;
+  }
+
+  static bool ShouldApplyBandwidthResolutionDowngrade(
+      bool allow_spatial_downgrade, int64_t now_ms, int64_t source_started_ms,
+      int64_t last_resolution_change_ms, int64_t current_area,
+      int64_t target_area) {
+    return allow_spatial_downgrade &&
+           IsMeaningfulBandwidthDownscale(current_area, target_area) &&
+           IsBandwidthStartupGraceElapsed(now_ms, source_started_ms) &&
+           now_ms >= last_resolution_change_ms &&
+           now_ms - last_resolution_change_ms >= kBandwidthResolutionCooldownMs;
+  }
+};
+
+} // namespace minirtc
+
+#endif
