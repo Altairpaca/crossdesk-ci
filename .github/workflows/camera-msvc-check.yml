@@ -1,0 +1,25 @@
+name: Camera MSVC DirectShow check
+on:
+  push:
+    branches:
+      - ci-msvc-check
+permissions:
+  contents: read
+jobs:
+  msvc:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5.1.0
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Compile DirectShow filter with MSVC
+        shell: cmd
+        run: |
+          cd apps\desktop\src\platform\windows\virtual_camera
+          cl /nologo /std:c++20 /EHsc /O2 /LD /DUNICODE /D_UNICODE /DNOMINMAX /I . /I dshow dshow\crossdesk_vcam_dshow.cpp /Fe:C:\Windows\Temp\crossdesk_vcam_dshow.dll /link /DEF:dshow\crossdesk_vcam_dshow.def strmiids.lib ole32.lib oleaut32.lib advapi32.lib user32.lib uuid.lib
+          if errorlevel 1 exit /b 1
+          dir C:\Windows\Temp\crossdesk_vcam_dshow.dll
