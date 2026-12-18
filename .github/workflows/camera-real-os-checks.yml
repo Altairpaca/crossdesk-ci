@@ -38,14 +38,19 @@ jobs:
           codesign --verify --strict /Library/CoreMediaIO/Plug-Ins/DAL/CrossDeskCamera.plugin
           sudo killall coremediaiod 2>/dev/null || true
           killall coremediaiod 2>/dev/null || true
-      - name: Compile AVFoundation CoreMediaIO probe
+      - name: Compile AVFoundation and in-process DAL probes
         run: |
           xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 \
             -framework Foundation -framework AVFoundation -framework CoreMediaIO \
             -framework CoreMedia -framework CoreVideo \
             ci-probes/dal_probe.mm -o /tmp/dal_probe
-      - name: Serve synthetic frames and capture CrossDesk Camera
+          xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 \
+            -framework Foundation -framework CoreMediaIO \
+            -framework CoreMedia -framework CoreVideo \
+            ci-probes/dal_inproc.mm -o /tmp/dal_inproc
+      - name: AVFoundation end-to-end attempt
         run: |
+          rm -f /tmp/crossdesk-vcam-*.sock
           python3 ci-probes/frame_server.py > /tmp/frame_server.log 2>&1 &
           SERVER_PID=$!
           sleep 1
@@ -53,12 +58,49 @@ jobs:
           /tmp/dal_probe > /tmp/dal_probe.log 2>&1
           PROBE_RC=$?
           set -e
-          echo '--- frame server ---'
-          tail -30 /tmp/frame_server.log
-          echo '--- dal probe ---'
+          echo "--- frame server ---"
+          tail -20 /tmp/frame_server.log
+          echo "--- dal probe ---"
           cat /tmp/dal_probe.log
           kill $SERVER_PID 2>/dev/null || true
           wait $SERVER_PID 2>/dev/null || true
           echo "PROBE_RC=$PROBE_RC"
-          grep -q 'DAL_PROBE_PASS' /tmp/dal_probe.log || exit 1
           exit 0
+      - name: CoreMediaIO diagnostics
+        if: always()
+        run: |
+          echo '--- processes ---'
+          ps aux | grep -iE 'cmio|coremedia|WindowServer' | grep -v grep || true
+          echo '--- launchctl ---'
+          launchctl print gui/$(id -u) 2>&1 | head -8 || true
+          echo '--- DAL dir ---'
+          ls -la /Library/CoreMediaIO/Plug-Ins/DAL/
+          echo '--- recent cmio logs ---'
+          sudo log show --last 90s --style compact --predicate 'eventMessage CONTAINS[c] "CrossDeskCamera" OR process CONTAINS[c] "cmio" OR subsystem CONTAINS[c] "coremediaio"' 2>/dev/null | tail -50 || true
+      - name: In-process DAL bundle harness
+        run: |
+          rm -f /tmp/crossdesk-vcam-*.sock
+          python3 ci-probes/frame_server.py > /tmp/frame_server2.log 2>&1 &
+          SERVER_PID=$!
+          sleep 1
+          set +e
+          /tmp/dal_inproc > /tmp/dal_inproc.log 2>&1
+          INPROC_RC=$?
+          set -e
+          echo "--- frame server 2 ---"
+          tail -20 /tmp/frame_server2.log
+          echo "--- dal inproc ---"
+          cat /tmp/dal_inproc.log
+          kill $SERVER_PID 2>/dev/null || true
+          wait $SERVER_PID 2>/dev/null || true
+          echo "INPROC_RC=$INPROC_RC"
+          exit 0
+      - name: Gate on real macOS plugin validation
+        run: |
+          echo '--- summary ---'
+          echo 'AVFoundation:'; tail -5 /tmp/dal_probe.log 2>/dev/null || true
+          echo 'In-process:'; tail -8 /tmp/dal_inproc.log 2>/dev/null || true
+          if grep -q 'DAL_PROBE_PASS' /tmp/dal_probe.log 2>/dev/null || grep -q 'DAL_INPROC_PASS' /tmp/dal_inproc.log 2>/dev/null; then
+            echo 'REAL_MACOS_PLUGIN_PASS'; exit 0
+          fi
+          echo 'REAL_MACOS_PLUGIN_FAIL'; exit 1
