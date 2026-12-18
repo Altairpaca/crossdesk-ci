@@ -35,6 +35,8 @@ extern "C" OSStatus stub_CMIOSampleBufferCreateForImageBuffer(CFAllocatorRef all
   if (!out) return -50;
   return CMSampleBufferCreateReadyWithImageBuffer(alloc, image, fmt, timing, out);
 }
+extern "C" UInt64 CMIOGetNextSequenceNumber(UInt64);
+extern "C" OSStatus CMIOSampleBufferCreateForImageBuffer(CFAllocatorRef, CVImageBufferRef, CMVideoFormatDescriptionRef, const CMSampleTimingInfo *, UInt64, uint32_t, CMSampleBufferRef *);
 #define CROSSDESK_INTERPOSE(_replacement, _replacee) \
   __attribute__((used)) static struct { const void *replacement; const void *replacee; } \
   _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
