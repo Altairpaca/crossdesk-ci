@@ -10,6 +10,43 @@
 #include <string>
 #include <unistd.h>
 
+#include <CoreMedia/CMSampleBuffer.h>
+#include <stdint.h>
+
+static std::atomic<CMIOObjectID> g_next_id{100};
+extern "C" OSStatus stub_CMIOObjectCreate(CMIOHardwarePlugInRef, CMIOObjectID, CMIOClassID, CMIOObjectID *out) {
+  if (!out) return -50;
+  *out = g_next_id.fetch_add(1);
+  return noErr;
+}
+extern "C" OSStatus stub_CMIOObjectsPublishedAndDied(CMIOHardwarePlugInRef, CMIOObjectID,
+    UInt32, const CMIOObjectID *, UInt32, const CMIOObjectID *) { return noErr; }
+extern "C" OSStatus stub_CMIOStreamClockCreate(CFAllocatorRef, CFStringRef, void *,
+    CMTime, UInt32, UInt32, CFTypeRef *out) {
+  if (out) *out = CFRetain(kCFNull);
+  return noErr;
+}
+extern "C" void stub_CMIOStreamClockInvalidate(CFTypeRef) {}
+extern "C" void stub_CMIOStreamClockPostTimingEvent(CMTime, UInt64, Boolean, CFTypeRef) {}
+extern "C" UInt64 stub_CMIOGetNextSequenceNumber(UInt64 seq) { return seq + 1; }
+extern "C" OSStatus stub_CMIOSampleBufferCreateForImageBuffer(CFAllocatorRef alloc,
+    CVImageBufferRef image, CMVideoFormatDescriptionRef fmt,
+    const CMSampleTimingInfo *timing, UInt64, uint32_t, CMSampleBufferRef *out) {
+  if (!out) return -50;
+  return CMSampleBufferCreateReadyWithImageBuffer(alloc, image, fmt, timing, out);
+}
+#define CROSSDESK_INTERPOSE(_replacement, _replacee) \
+  __attribute__((used)) static struct { const void *replacement; const void *replacee; } \
+  _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
+    (const void *)(uintptr_t)&_replacement, (const void *)(uintptr_t)&_replacee };
+CROSSDESK_INTERPOSE(stub_CMIOObjectCreate, CMIOObjectCreate)
+CROSSDESK_INTERPOSE(stub_CMIOObjectsPublishedAndDied, CMIOObjectsPublishedAndDied)
+CROSSDESK_INTERPOSE(stub_CMIOStreamClockCreate, CMIOStreamClockCreate)
+CROSSDESK_INTERPOSE(stub_CMIOStreamClockInvalidate, CMIOStreamClockInvalidate)
+CROSSDESK_INTERPOSE(stub_CMIOStreamClockPostTimingEvent, CMIOStreamClockPostTimingEvent)
+CROSSDESK_INTERPOSE(stub_CMIOGetNextSequenceNumber, CMIOGetNextSequenceNumber)
+CROSSDESK_INTERPOSE(stub_CMIOSampleBufferCreateForImageBuffer, CMIOSampleBufferCreateForImageBuffer)
+
 static std::atomic<int> g_alerts{0};
 
 static void StreamAltered(CMIOStreamID, void*, void*) {
