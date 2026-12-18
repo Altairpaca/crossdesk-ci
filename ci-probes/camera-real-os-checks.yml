@@ -1,0 +1,64 @@
+name: Camera real OS path checks
+on:
+  push:
+    branches:
+      - ci-real-os-check
+permissions:
+  contents: read
+jobs:
+  win10-path:
+    name: Windows Server 2022 Win10 DirectShow path
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5.1.0
+        with:
+          persist-credentials: false
+      - name: Check OS build and run unforced Win10 path probe
+        shell: powershell
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          & ".\ci-probes\run_win_probe.ps1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  macos-dal:
+    name: macOS 15 DAL plugin real device probe
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5.1.0
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Build and install CrossDeskCamera DAL plugin
+        run: |
+          chmod +x apps/desktop/scripts/macos/bundle_camera.sh
+          ./apps/desktop/scripts/macos/bundle_camera.sh /tmp/CrossDeskCamera.pkg
+          sudo installer -pkg /tmp/CrossDeskCamera.pkg -target /
+          ls -l /Library/CoreMediaIO/Plug-Ins/DAL/CrossDeskCamera.plugin/Contents/MacOS/CrossDeskCamera
+          codesign --verify --strict /Library/CoreMediaIO/Plug-Ins/DAL/CrossDeskCamera.plugin
+          sudo killall coremediaiod 2>/dev/null || true
+          killall coremediaiod 2>/dev/null || true
+      - name: Compile AVFoundation CoreMediaIO probe
+        run: |
+          xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 \
+            -framework Foundation -framework AVFoundation -framework CoreMediaIO \
+            -framework CoreMedia -framework CoreVideo \
+            ci-probes/dal_probe.mm -o /tmp/dal_probe
+      - name: Serve synthetic frames and capture CrossDesk Camera
+        run: |
+          python3 ci-probes/frame_server.py > /tmp/frame_server.log 2>&1 &
+          SERVER_PID=$!
+          sleep 1
+          set +e
+          /tmp/dal_probe > /tmp/dal_probe.log 2>&1
+          PROBE_RC=$?
+          set -e
+          echo '--- frame server ---'
+          tail -30 /tmp/frame_server.log
+          echo '--- dal probe ---'
+          cat /tmp/dal_probe.log
+          kill $SERVER_PID 2>/dev/null || true
+          wait $SERVER_PID 2>/dev/null || true
+          echo "PROBE_RC=$PROBE_RC"
+          grep -q 'DAL_PROBE_PASS' /tmp/dal_probe.log || exit 1
+          exit 0
