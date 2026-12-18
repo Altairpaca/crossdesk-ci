@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <stdint.h>
 
+extern "C" CMIOHardwarePlugInRef PlugInMain(CFAllocatorRef, CFUUIDRef);
 static std::atomic<int> g_alerts{0};
 static void StreamAltered(CMIOStreamID, void*, void*) { g_alerts.fetch_add(1); }
 
