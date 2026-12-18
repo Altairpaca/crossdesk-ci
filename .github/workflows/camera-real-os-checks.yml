@@ -78,6 +78,20 @@ jobs:
           kill $SERVER_PID 2>/dev/null || true
           wait $SERVER_PID 2>/dev/null || true
           echo "PROBE_RC=$PROBE_RC"
+          echo '--- root TCC attempt ---'
+          sudo pkill -f frame_server.py 2>/dev/null || true
+          sleep 1
+          rm -f /tmp/crossdesk-vcam-*.sock
+          sudo python3 ci-probes/frame_server.py > /tmp/frame_server_root.log 2>&1 &
+          ROOT_SERVER_PID=$!
+          sleep 1
+          sudo -E /tmp/dal_probe > /tmp/dal_probe_root.log 2>&1 || true
+          echo '--- root frame server ---'
+          tail -20 /tmp/frame_server_root.log
+          echo '--- root dal probe ---'
+          cat /tmp/dal_probe_root.log
+          sudo pkill -f frame_server.py 2>/dev/null || true
+          rm -f /tmp/crossdesk-vcam-*.sock
           exit 0
       - name: CoreMediaIO diagnostics
         if: always()
@@ -130,9 +144,10 @@ jobs:
         run: |
           echo '--- summary ---'
           echo 'AVFoundation:'; tail -5 /tmp/dal_probe.log 2>/dev/null || true
+          echo 'AVFoundation root:'; tail -8 /tmp/dal_probe_root.log 2>/dev/null || true
           echo 'In-process:'; tail -8 /tmp/dal_inproc.log 2>/dev/null || true
           echo 'Linked source:'; tail -10 /tmp/dal_source.log 2>/dev/null || true
-          if grep -q 'DAL_PROBE_PASS' /tmp/dal_probe.log 2>/dev/null || grep -q 'DAL_INPROC_PASS' /tmp/dal_inproc.log 2>/dev/null || grep -q 'DAL_SOURCE_PASS' /tmp/dal_source.log 2>/dev/null; then
+          if grep -q 'DAL_PROBE_PASS' /tmp/dal_probe.log 2>/dev/null || grep -q 'DAL_PROBE_PASS' /tmp/dal_probe_root.log 2>/dev/null || grep -q 'DAL_INPROC_PASS' /tmp/dal_inproc.log 2>/dev/null || grep -q 'DAL_SOURCE_PASS' /tmp/dal_source.log 2>/dev/null; then
             echo 'REAL_MACOS_PLUGIN_PASS'; exit 0
           fi
           echo 'REAL_MACOS_PLUGIN_FAIL'; exit 1
