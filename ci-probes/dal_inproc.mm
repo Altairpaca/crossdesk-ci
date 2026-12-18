@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <unistd.h>
 
 static std::atomic<int> g_alerts{0};
@@ -120,9 +121,9 @@ int main(void) {
 
     int frames = 0, nonblack = 0, print_index = 0;
     for (int i = 0; i < 100 && frames < 8; ++i) {
-      void *sample = nullptr;
-      if (CMSimpleQueueGetCount(queue) > 0 &&
-          CMSimpleQueueDequeue(queue, (const void **)&sample) == noErr && sample) {
+      if (CMSimpleQueueGetCount(queue) > 0) {
+        const void *sample = CMSimpleQueueDequeue(queue);
+        if (!sample) { usleep(100000); continue; }
         ++frames;
         if (PixelNonBlack((CMSampleBufferRef)sample, &print_index)) ++nonblack;
       } else {
