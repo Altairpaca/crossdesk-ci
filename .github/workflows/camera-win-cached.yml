@@ -1,0 +1,61 @@
+name: Camera windows cached desktop check
+on:
+  push:
+    branches:
+      - ci-win-cached
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    name: Build Windows x64 camera host cached
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      VERSION_NUM: v1.7.13-20261219
+      WINDOWS_ARCH: x64
+      USE_CUDA: "false"
+      AMD_AMF_SDK_DIR: ${{ github.workspace }}/build/amf-sdk
+      XMAKE_GLOBALDIR: D:\xmake_global
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5.1.0
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Restore cached desktop dependencies
+        uses: actions/cache/restore@v5.1.0
+        with:
+          path: D:\xmake_global\.xmake\packages
+          key: desktop-deps-v2-windows-2022-x64-msvc14.44.35207-cuda12.6.3-xmake3.1.1-restore
+          restore-keys: |
+            desktop-deps-v2-windows-2022-x64-msvc14.44.35207-cuda12.6.3-xmake3.1.1-
+      - name: Ensure minimum Xmake version
+        uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: "3.1.1"
+      - name: Checkout AMD AMF SDK headers
+        uses: actions/checkout@v5.1.0
+        with:
+          repository: GPUOpen-LibrariesAndSDKs/AMF
+          ref: ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a
+          path: build/amf-sdk
+          sparse-checkout: amf/public/include
+          persist-credentials: false
+      - name: Configure
+        shell: pwsh
+        run: |
+          xmake f -v -p windows -a x64 -m release --CROSSDESK_VERSION=$env:VERSION_NUM --CROSSDESK_PORTABLE=false --USE_CUDA=false "--AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR" -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and package
+        shell: pwsh
+        run: |
+          xmake b -vy crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload installer
+        uses: actions/upload-artifact@v6.0.0
+        with:
+          name: host-check-win-x64
+          path: apps/desktop/scripts/windows/crossdesk-win-x64-*.exe
+          if-no-files-found: error
