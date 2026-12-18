@@ -52,10 +52,11 @@ jobs:
             ci-probes/dal_inproc.mm -o /tmp/dal_inproc
           xcrun --sdk macosx clang++ -std=c++17 -O1 -Iapps/desktop/src -c \
             apps/desktop/src/platform/macos/virtual_camera/dal/crossdesk_camera_plugin.cpp -o /tmp/dal_plugin.o
+          xcrun --sdk macosx clang++ -std=c++17 -O1 -c ci-probes/dal_shims.cpp -o /tmp/dal_shims.o
           xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 \
-            -framework Foundation -framework CoreMediaIO -framework CoreMediaIO \
+            -framework Foundation -framework CoreMediaIO \
             -framework CoreMedia -framework CoreVideo -framework IOKit \
-            ci-probes/dal_source_probe.mm /tmp/dal_plugin.o -o /tmp/dal_source_probe
+            ci-probes/dal_source_probe.mm /tmp/dal_plugin.o /tmp/dal_shims.o -o /tmp/dal_source_probe
       - name: AVFoundation end-to-end attempt
         run: |
           rm -f /tmp/crossdesk-vcam-*.sock

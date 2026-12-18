@@ -12,32 +12,6 @@
 #include <unistd.h>
 #include <stdint.h>
 
-static std::atomic<CMIOObjectID> g_next_id{100};
-extern "C" {
-OSStatus CMIOObjectCreate(CMIOHardwarePlugInRef, CMIOObjectID, CMIOClassID, CMIOObjectID *out) {
-  if (!out) return -50;
-  *out = g_next_id.fetch_add(1);
-  return noErr;
-}
-OSStatus CMIOObjectsPublishedAndDied(CMIOHardwarePlugInRef, CMIOObjectID,
-    UInt32, const CMIOObjectID *, UInt32, const CMIOObjectID *) { return noErr; }
-OSStatus CMIOStreamClockCreate(CFAllocatorRef, CFStringRef, void *,
-    CMTime, UInt32, UInt32, CFTypeRef *out) {
-  if (out) *out = CFRetain(kCFNull);
-  return noErr;
-}
-void CMIOStreamClockInvalidate(CFTypeRef) {}
-void CMIOStreamClockPostTimingEvent(CMTime, UInt64, Boolean, CFTypeRef) {}
-OSStatus CMIOSampleBufferCreateForImageBuffer(CFAllocatorRef alloc,
-    CVImageBufferRef image, CMVideoFormatDescriptionRef fmt,
-    const CMSampleTimingInfo *timing, UInt64, CMIOSampleBufferDiscontinuityFlags,
-    CMSampleBufferRef *out) {
-  if (!out) return -50;
-  return CMSampleBufferCreateReadyWithImageBuffer(alloc, image, fmt, timing, out);
-}
-CMIOHardwarePlugInRef PlugInMain(CFAllocatorRef, CFUUIDRef);
-}
-
 static std::atomic<int> g_alerts{0};
 static void StreamAltered(CMIOStreamID, void*, void*) { g_alerts.fetch_add(1); }
 
