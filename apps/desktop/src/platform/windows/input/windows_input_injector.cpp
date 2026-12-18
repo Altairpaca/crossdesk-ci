@@ -1,0 +1,289 @@
+#include "windows_input_injector.h"
+
+#include <array>
+#include <condition_variable>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <queue>
+#include <thread>
+#include <utility>
+
+#include "desktop_transition_policy.h"
+#include "display_info.h"
+#include "interactive_desktop.h"
+#include "rd_log.h"
+#include "screen_capturer/display_label.h"
+#include "unattended_security.h"
+#include "windows_thread_dpi.h"
+
+namespace crossdesk {
+namespace {
+
+struct InputDisplayLookup {
+  const std::string& name;
+  std::optional<RECT> bounds;
+
+  bool Read(HMONITOR monitor) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info) || IsRectEmpty(&info.rcMonitor) ||
+        GetDisplayLabel(info.szDevice) != name)
+      return false;
+    bounds = info.rcMonitor;
+    return true;
+  }
+
+  static BOOL CALLBACK Visit(HMONITOR monitor, HDC, LPRECT, LPARAM context) {
+    auto& lookup = *reinterpret_cast<InputDisplayLookup*>(context);
+    return lookup.Read(monitor) ? FALSE : TRUE;
+  }
+};
+
+bool IsVMwareWindow(HWND window) {
+  wchar_t name[64]{};
+  if (!window || !GetClassNameW(window, name, 64)) return false;
+  return wcscmp(name, L"VMUIFrame") == 0 || wcscmp(name, L"MKSEmbedded") == 0 ||
+         wcscmp(name, L"VMware.GuestWindow") == 0;
+}
+
+std::optional<DWORD> ProcessIntegrity(HANDLE process) {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return {};
+  constexpr size_t size = sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE;
+  alignas(TOKEN_MANDATORY_LABEL) BYTE buffer[size];
+  DWORD bytes = 0;
+  const BOOL ok = GetTokenInformation(token, TokenIntegrityLevel, buffer,
+                                      sizeof(buffer), &bytes);
+  CloseHandle(token);
+  if (!ok) return {};
+  const auto* label = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buffer);
+  const auto sid = label->Label.Sid;
+  if (!sid || !IsValidSid(sid)) return {};
+  const auto count = *GetSidSubAuthorityCount(sid);
+  if (!count) return {};
+  return *GetSidSubAuthority(sid, count - 1);
+}
+
+// Keep a bounded set of process handles on the input thread. The handle
+// identifies the original process even if its PID is subsequently reused.
+std::optional<DWORD> TargetIntegrity(DWORD pid) {
+  struct Entry {
+    DWORD pid = 0;
+    std::unique_ptr<void, decltype(&CloseHandle)> process{nullptr, CloseHandle};
+    std::optional<DWORD> level;
+    ULONGLONG expires = 0;
+  };
+  static thread_local std::array<Entry, 4> cache;
+  static thread_local size_t next = 0;
+  const auto now = GetTickCount64();
+  Entry* slot = nullptr;
+  for (auto& cached : cache) {
+    if (cached.pid != pid) continue;
+    slot = &cached;
+    if (now >= cached.expires) break;
+    if (!cached.process) return {};
+    DWORD status = 0;
+    if (GetExitCodeProcess(cached.process.get(), &status) && status == STILL_ACTIVE)
+      return cached.level;
+    break;
+  }
+  auto& entry = slot ? *slot : cache[next++ % cache.size()];
+  entry.pid = pid;
+  entry.process.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+  entry.level = entry.process ? ProcessIntegrity(entry.process.get()) : std::nullopt;
+  // Recheck an inaccessible token promptly and refresh long-lived processes.
+  entry.expires = now + (entry.level ? 5000 : 100);
+  return entry.level;
+}
+
+void WarnMissingInputService(DWORD pid, DWORD target, DWORD host) {
+  static thread_local ULONGLONG last_warning = 0;
+  const auto now = GetTickCount64();
+  if (last_warning && now - last_warning < 2000) return;
+  last_warning = now;
+  LOG_WARN("Windows input service unavailable for higher-integrity target: "
+           "pid={}, target={}, host={}, trying local input", pid, target, host);
+}
+
+struct InputResult {
+  UINT sent;
+  DWORD error;
+  bool requires_worker = false;
+};
+
+InputResult InjectOnUserDesktop(INPUT* inputs, UINT count) {
+  if (!IsCurrentSessionUnlocked()) {
+    return {0, ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION};
+  }
+  ScopedInteractiveDesktop desktop;
+  if (!desktop.Bind(L"")) {
+    const DWORD error = GetLastError();
+    // A library may have created a window/hook on an opted-in thread. This
+    // failure occurs before SendInput, so retrying on the worker is safe.
+    return {0, error != ERROR_SUCCESS ? error : ERROR_GEN_FAILURE,
+            error == ERROR_BUSY};
+  }
+  if (!desktop.IsReceivingInput()) {
+    return {0, ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION};
+  }
+  // Lock screens and UAC still require the session-checked service path.
+  if (_wcsicmp(desktop.name().c_str(), L"Default") != 0) {
+    return {0, ERROR_ACCESS_DENIED};
+  }
+  SetLastError(ERROR_SUCCESS);
+  const UINT sent = SendInput(count, inputs, sizeof(INPUT));
+  if (sent == count) return {sent, ERROR_SUCCESS};
+  const DWORD error = GetLastError();
+  return {sent, error != ERROR_SUCCESS ? error : ERROR_GEN_FAILURE};
+}
+
+class UserDesktopInputWorker {
+ public:
+  UserDesktopInputWorker() : thread_([this] { Run(); }) {}
+
+  ~UserDesktopInputWorker() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    wake_.notify_one();
+    thread_.join();
+  }
+
+  InputResult Send(INPUT* inputs, UINT count) {
+    std::packaged_task<InputResult()> task(
+        [inputs, count] { return InjectOnUserDesktop(inputs, count); });
+    auto result = task.get_future();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      pending_.push(std::move(task));
+    }
+    wake_.notify_one();
+    return result.get();
+  }
+
+ private:
+  void Run() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+      wake_.wait(lock, [this] { return stopping_ || !pending_.empty(); });
+      if (pending_.empty()) return;
+      auto task = std::move(pending_.front());
+      pending_.pop();
+      lock.unlock();
+      task();
+      lock.lock();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  std::queue<std::packaged_task<InputResult()>> pending_;
+  bool stopping_ = false;
+  std::thread thread_;
+};
+
+}  // namespace
+
+std::optional<RECT> GetWindowsInputDisplayBounds(const DisplayInfo& display) {
+  if (display.width <= 0 || display.height <= 0 || display.name.empty()) return {};
+  ScopedWindowsPhysicalCoordinates coordinates;
+  InputDisplayLookup lookup{display.name, std::nullopt};
+  // Capture can still hold an old handle when Windows replaces it during a
+  // mode switch. Find the same output instead of following the primary display.
+  if (!display.handle || !lookup.Read(static_cast<HMONITOR>(display.handle)))
+    EnumDisplayMonitors(nullptr, nullptr, InputDisplayLookup::Visit,
+                        reinterpret_cast<LPARAM>(&lookup));
+  return lookup.bounds;
+}
+
+bool ShouldTryUserDesktopInput(bool consent, bool service_available,
+                               WindowsInputKind kind,
+                               const POINT* mouse_target) {
+  if (consent || !IsDefaultDesktopReceivingInput()) return false;
+  static const bool is_system = IsLocalSystemProcess();
+  if (is_system) return true;
+
+  // A menu can capture clicks outside its bounds. Re-sample ownership on
+  // every event, even if the foreground window and pointer haven't changed.
+  const HWND foreground = GetForegroundWindow();
+  const HWND hit = mouse_target ? WindowFromPhysicalPoint(*mouse_target) : nullptr;
+  // VMware's outer frame and guest surface can run at different levels.
+  if (service_available && (IsVMwareWindow(foreground) || IsVMwareWindow(hit)))
+    return false;
+
+  static const auto self = ProcessIntegrity(GetCurrentProcess());
+  GUITHREADINFO gui{sizeof(GUITHREADINFO)};
+  const bool have_gui = GetGUIThreadInfo(0, &gui) != FALSE;
+  if (!have_gui) gui = {};
+  bool unknown = !self || !foreground || !have_gui || (mouse_target && !hit);
+  const HWND recipient =
+      kind == WindowsInputKind::mouse ? gui.hwndCapture : gui.hwndFocus;
+  DWORD previous = 0;
+  for (HWND window : {foreground, gui.hwndMenuOwner, recipient, hit}) {
+    if (!window) continue;
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(window, &pid) || !pid) {
+      unknown = true;
+      continue;
+    }
+    if (pid == previous || pid == GetCurrentProcessId()) continue;
+    previous = pid;
+    const auto target = TargetIntegrity(pid);
+    if (!target || !self) {
+      unknown = true;
+      continue;
+    }
+    if (*target <= *self) continue;
+    // SendInput can report success without reaching the menu. Select the
+    // service before sending, never replay an ambiguous click or key.
+    if (!service_available) WarnMissingInputService(pid, *target, *self);
+    return !service_available;
+  }
+  if (!unknown) return true;
+  // During focus transitions or for inaccessible processes retain the
+  // previous desktop policy. Missing information alone isn't a new grant.
+  static const bool elevated = IsAdministratorProcess();
+  return PreferUserDesktopInput(true, false, service_available, elevated);
+}
+
+UINT SendInputOnUserDesktop(const INPUT& input) {
+  INPUT copy = input;
+  return SendInputOnUserDesktop(&copy, 1);
+}
+
+UINT SendInputOnUserDesktop(INPUT* inputs, UINT count) {
+  if (!inputs || count == 0) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+  InputResult result{0, ERROR_SUCCESS, true};
+  if (ScopedUserDesktopInputThread::IsCurrent())
+    result = InjectOnUserDesktop(inputs, count);
+  if (result.requires_worker) {
+    static UserDesktopInputWorker worker;
+    result = worker.Send(inputs, count);
+  }
+  const DWORD error = result.error;
+  if (error != ERROR_SUCCESS) {
+    // Include session identity even when Windows reports no useful SendInput
+    // error (for example UIPI). Keep repeated mouse-move failures bounded.
+    static std::mutex log_mutex;
+    static ULONGLONG last_log_tick = 0;
+    std::lock_guard<std::mutex> lock(log_mutex);
+    const ULONGLONG now = GetTickCount64();
+    if (last_log_tick == 0 || now - last_log_tick >= 2000) {
+      DWORD session_id = 0xFFFFFFFF;
+      ProcessIdToSessionId(GetCurrentProcessId(), &session_id);
+      LOG_WARN("User desktop input unavailable: session_id={}, error={}",
+               session_id, error);
+      last_log_tick = now;
+    }
+  }
+  SetLastError(error);
+  return result.sent;
+}
+
+}  // namespace crossdesk
